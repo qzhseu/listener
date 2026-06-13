@@ -1,0 +1,951 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+MeetScribe 主界面
+基于 CustomTkinter 的录音 + 转写助手 GUI
+"""
+
+import os
+import threading
+import logging
+import time
+from datetime import datetime
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
+
+from transcriber import Transcriber
+from recorder import Recorder
+from config import Config
+from file_manager import FileManager, FileStatus
+
+logger = logging.getLogger("MeetScribe")
+
+# ── 常量 ──────────────────────────────────────────────────────
+
+OUTPUT_FORMATS = {
+    "LLM Markdown": "llm-md",
+    "Markdown": "md",
+    "纯文本 (txt)": "txt",
+    "SRT 字幕": "srt",
+    "JSON": "json",
+}
+
+AUDIO_EXTENSIONS = [
+    ("音频文件", "*.wav *.mp3 *.m4a *.flac *.ogg *.oga *.opus"),
+    ("WAV", "*.wav"),
+    ("MP3", "*.mp3"),
+    ("M4A", "*.m4a"),
+    ("FLAC", "*.flac"),
+    ("OGG/OGA", "*.ogg *.oga *.opus"),
+    ("所有文件", "*.*"),
+]
+
+MODEL_CACHE_DIR = r"C:\Users\kingdee\.qoderwork\workspace\mpntchrqlh88g16w\models_cache"
+
+LEFT_PANEL_WIDTH = 300
+BOTTOM_PANEL_HEIGHT = 120
+
+
+# ── 主窗口 ────────────────────────────────────────────────────
+
+class MeetScribeApp(ctk.CTk):
+    """MeetScribe 主应用窗口"""
+
+    def __init__(self):
+        super().__init__()
+
+        # ── 基础配置 ──
+        self.title("MeetScribe - 会议录音转写助手")
+        self.geometry("1000x700")
+        self.minsize(800, 600)
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        # ── 核心组件 ──
+        self.config = Config()
+        self.file_manager = FileManager()
+        self.recorder = Recorder(
+            save_dir=self.config.get("recording_dir", r"C:\MeetScribe\recordings"),
+        )
+        self.transcriber = Transcriber(
+            model_cache_dir=MODEL_CACHE_DIR,
+            device="cpu",
+        )
+
+        # ── 录音状态 ──
+        self._recording = False
+        self._record_start_time = None
+        self._timer_after_id = None
+
+        # ── 转写线程控制 ──
+        self._transcribing = False
+
+        # ── 文件行 widget 映射 ──
+        self._file_rows = {}  # file_path -> dict of widgets
+
+        # ── 选中文件 ──
+        self._selected_file_path = None
+
+        # 注册录音回调
+        self.recorder.on_state_change = self._on_recorder_state_change
+        self.recorder.on_save = self._on_recorder_save
+        self.recorder.on_tick = self._on_recorder_tick
+
+        # 注册文件管理监听
+        self.file_manager.add_listener(self._on_file_manager_event)
+
+        # ── 构建界面 ──
+        self._build_ui()
+
+        # ── 恢复配置到控件 ──
+        self._restore_config()
+
+        # ── 关闭事件 ──
+        self.protocol("WM_DELETE_WINDOW", self._on_closing)
+
+        self._log("MeetScribe 已启动，就绪。")
+
+    # ══════════════════════════════════════════════════════════
+    #  UI 构建
+    # ══════════════════════════════════════════════════════════
+
+    def _build_ui(self):
+        """构建整体布局"""
+        # 主容器：上方（左+右）+ 下方日志
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=0)  # 左面板固定
+        self.grid_columnconfigure(1, weight=1)  # 右面板弹性
+        self.grid_rowconfigure(1, weight=0)     # 底部日志固定
+
+        # ── 左面板 ──
+        self._build_left_panel()
+
+        # ── 右面板 ──
+        self._build_right_panel()
+
+        # ── 底部日志 ──
+        self._build_bottom_panel()
+
+    # ── 左面板 ────────────────────────────────────────────────
+
+    def _build_left_panel(self):
+        """左侧面板：录音控制 + 转写设置"""
+        left = ctk.CTkFrame(self, width=LEFT_PANEL_WIDTH, corner_radius=0)
+        left.grid(row=0, column=0, sticky="nsw")
+        left.grid_propagate(False)
+
+        # 内部滚动（防止内容溢出）
+        inner = ctk.CTkScrollableFrame(left, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=8, pady=8)
+
+        # ── 录音控制区 ──
+        self._build_recording_section(inner)
+
+        # 分隔线
+        ctk.CTkFrame(inner, height=2, fg_color="gray30").pack(
+            fill="x", pady=12
+        )
+
+        # ── 转写设置区 ──
+        self._build_transcription_settings(inner)
+
+    def _build_recording_section(self, parent):
+        """录音控制区域"""
+        # 标题
+        ctk.CTkLabel(
+            parent, text="录音控制", font=ctk.CTkFont(size=16, weight="bold")
+        ).pack(anchor="w", pady=(0, 8))
+
+        # 状态指示
+        status_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        status_frame.pack(fill="x", pady=(0, 6))
+
+        self._record_status_dot = ctk.CTkLabel(
+            status_frame, text="", width=12, height=12,
+            fg_color="gray40", corner_radius=6,
+        )
+        self._record_status_dot.pack(side="left", padx=(0, 6))
+
+        self._record_status_label = ctk.CTkLabel(
+            status_frame, text="未录音", font=ctk.CTkFont(size=13)
+        )
+        self._record_status_label.pack(side="left")
+
+        # 计时器
+        self._timer_label = ctk.CTkLabel(
+            parent, text="00:00:00",
+            font=ctk.CTkFont(size=28, weight="bold"),
+            text_color="gray50",
+        )
+        self._timer_label.pack(pady=(6, 10))
+
+        # 按钮组
+        btn_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        btn_frame.pack(fill="x")
+
+        self._btn_start_record = ctk.CTkButton(
+            btn_frame, text="开始录音", fg_color="#2cc985",
+            hover_color="#25a56e", command=self._start_recording,
+        )
+        self._btn_start_record.pack(side="left", expand=True, fill="x", padx=(0, 4))
+
+        self._btn_stop_record = ctk.CTkButton(
+            btn_frame, text="停止录音", fg_color="#e74c3c",
+            hover_color="#c0392b", command=self._stop_recording,
+            state="disabled",
+        )
+        self._btn_stop_record.pack(side="right", expand=True, fill="x", padx=(4, 0))
+
+    def _build_transcription_settings(self, parent):
+        """转写设置区域"""
+        # 标题
+        ctk.CTkLabel(
+            parent, text="转写设置", font=ctk.CTkFont(size=16, weight="bold")
+        ).pack(anchor="w", pady=(0, 8))
+
+        # 输出格式
+        ctk.CTkLabel(parent, text="输出格式", font=ctk.CTkFont(size=12)).pack(
+            anchor="w", pady=(0, 2)
+        )
+        format_labels = list(OUTPUT_FORMATS.keys())
+        self._format_var = ctk.StringVar(value=format_labels[0])
+        self._format_dropdown = ctk.CTkOptionMenu(
+            parent, variable=self._format_var, values=format_labels,
+            width=260,
+        )
+        self._format_dropdown.pack(pady=(0, 10))
+
+        # 说话人映射
+        ctk.CTkLabel(
+            parent, text="说话人名称映射", font=ctk.CTkFont(size=12)
+        ).pack(anchor="w", pady=(4, 2))
+
+        spk_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        spk_frame.pack(fill="x", pady=(0, 4))
+
+        ctk.CTkLabel(spk_frame, text="SPEAKER_00 →", width=90, anchor="w").pack(
+            side="left"
+        )
+        self._spk0_entry = ctk.CTkEntry(
+            spk_frame, placeholder_text="说话人1名称", width=150,
+        )
+        self._spk0_entry.pack(side="left", fill="x", expand=True)
+
+        spk_frame2 = ctk.CTkFrame(parent, fg_color="transparent")
+        spk_frame2.pack(fill="x", pady=(0, 10))
+
+        ctk.CTkLabel(spk_frame2, text="SPEAKER_01 →", width=90, anchor="w").pack(
+            side="left"
+        )
+        self._spk1_entry = ctk.CTkEntry(
+            spk_frame2, placeholder_text="说话人2名称", width=150,
+        )
+        self._spk1_entry.pack(side="left", fill="x", expand=True)
+
+        # 录音保存路径
+        ctk.CTkLabel(
+            parent, text="录音保存目录", font=ctk.CTkFont(size=12)
+        ).pack(anchor="w", pady=(4, 2))
+
+        rec_path_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        rec_path_frame.pack(fill="x", pady=(0, 8))
+
+        self._rec_dir_entry = ctk.CTkEntry(
+            rec_path_frame, placeholder_text="录音保存路径", width=200,
+        )
+        self._rec_dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+
+        ctk.CTkButton(
+            rec_path_frame, text="浏览", width=56,
+            command=self._browse_recording_dir,
+        ).pack(side="right")
+
+        # 转写输出路径
+        ctk.CTkLabel(
+            parent, text="转写输出目录", font=ctk.CTkFont(size=12)
+        ).pack(anchor="w", pady=(4, 2))
+
+        out_path_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        out_path_frame.pack(fill="x", pady=(0, 8))
+
+        self._out_dir_entry = ctk.CTkEntry(
+            out_path_frame, placeholder_text="转写输出路径", width=200,
+        )
+        self._out_dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+
+        ctk.CTkButton(
+            out_path_frame, text="浏览", width=56,
+            command=self._browse_output_dir,
+        ).pack(side="right")
+
+    # ── 右面板 ────────────────────────────────────────────────
+
+    def _build_right_panel(self):
+        """右侧面板：文件列表 + 操作工具栏"""
+        right = ctk.CTkFrame(self, corner_radius=0, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="nsew", padx=(2, 0))
+        right.grid_rowconfigure(1, weight=1)
+        right.grid_columnconfigure(0, weight=1)
+
+        # 标题栏
+        title_frame = ctk.CTkFrame(right, fg_color="transparent")
+        title_frame.grid(row=0, column=0, sticky="ew", pady=(8, 4), padx=8)
+
+        ctk.CTkLabel(
+            title_frame, text="文件列表",
+            font=ctk.CTkFont(size=16, weight="bold"),
+        ).pack(side="left")
+
+        self._file_count_label = ctk.CTkLabel(
+            title_frame, text="共 0 个文件",
+            font=ctk.CTkFont(size=12), text_color="gray50",
+        )
+        self._file_count_label.pack(side="right")
+
+        # ── 文件列表（表头 + 滚动区域） ──
+        list_container = ctk.CTkFrame(right, fg_color="transparent")
+        list_container.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
+        list_container.grid_rowconfigure(1, weight=1)
+        list_container.grid_columnconfigure(0, weight=1)
+
+        # 表头
+        header = ctk.CTkFrame(list_container, height=32, corner_radius=4)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 2))
+        header.grid_columnconfigure(0, weight=3)  # 文件名
+        header.grid_columnconfigure(1, weight=1)  # 时长
+        header.grid_columnconfigure(2, weight=1)  # 大小
+        header.grid_columnconfigure(3, weight=1)  # 状态
+        header.grid_columnconfigure(4, weight=1)  # 操作
+
+        col_style = {"font": ctk.CTkFont(size=12, weight="bold"), "anchor": "w"}
+        ctk.CTkLabel(header, text="  文件名", **col_style).grid(
+            row=0, column=0, sticky="w", padx=4
+        )
+        ctk.CTkLabel(header, text="时长", **col_style).grid(
+            row=0, column=1, sticky="w", padx=4
+        )
+        ctk.CTkLabel(header, text="大小", **col_style).grid(
+            row=0, column=2, sticky="w", padx=4
+        )
+        ctk.CTkLabel(header, text="状态", **col_style).grid(
+            row=0, column=3, sticky="w", padx=4
+        )
+        ctk.CTkLabel(header, text="操作", **col_style).grid(
+            row=0, column=4, sticky="w", padx=4
+        )
+
+        # 文件列表滚动区域
+        self._file_list_frame = ctk.CTkScrollableFrame(
+            list_container, corner_radius=4, fg_color="transparent",
+        )
+        self._file_list_frame.grid(row=1, column=0, sticky="nsew")
+        self._file_list_frame.grid_columnconfigure(0, weight=3)
+        self._file_list_frame.grid_columnconfigure(1, weight=1)
+        self._file_list_frame.grid_columnconfigure(2, weight=1)
+        self._file_list_frame.grid_columnconfigure(3, weight=1)
+        self._file_list_frame.grid_columnconfigure(4, weight=1)
+
+        # 空列表提示
+        self._empty_label = ctk.CTkLabel(
+            self._file_list_frame,
+            text="暂无文件，请点击「添加文件」或录音后自动添加",
+            text_color="gray50", font=ctk.CTkFont(size=13),
+        )
+        self._empty_label.grid(row=0, column=0, columnspan=5, pady=40)
+
+        # ── 工具栏 ──
+        self._build_toolbar(right)
+
+    def _build_toolbar(self, parent):
+        """底部工具栏"""
+        toolbar = ctk.CTkFrame(parent, height=50, corner_radius=6)
+        toolbar.grid(row=2, column=0, sticky="ew", padx=8, pady=(4, 8))
+
+        # 左侧按钮
+        btn_frame = ctk.CTkFrame(toolbar, fg_color="transparent")
+        btn_frame.pack(side="left", padx=8, pady=8)
+
+        self._btn_add = ctk.CTkButton(
+            btn_frame, text="添加文件", width=90,
+            command=self._add_files,
+        )
+        self._btn_add.pack(side="left", padx=(0, 6))
+
+        self._btn_delete = ctk.CTkButton(
+            btn_frame, text="删除选中", width=90, fg_color="#e67e22",
+            hover_color="#d35400", command=self._delete_selected,
+        )
+        self._btn_delete.pack(side="left", padx=(0, 6))
+
+        self._btn_clear = ctk.CTkButton(
+            btn_frame, text="清空列表", width=90, fg_color="gray40",
+            hover_color="gray30", command=self._clear_files,
+        )
+        self._btn_clear.pack(side="left", padx=(0, 6))
+
+        self._btn_transcribe = ctk.CTkButton(
+            btn_frame, text="开始转写", width=100, fg_color="#2980b9",
+            hover_color="#2471a3", command=self._start_transcription,
+        )
+        self._btn_transcribe.pack(side="left", padx=(0, 6))
+
+        # 右侧格式和输出路径
+        right_frame = ctk.CTkFrame(toolbar, fg_color="transparent")
+        right_frame.pack(side="right", padx=8, pady=8)
+
+        ctk.CTkLabel(right_frame, text="格式:", font=ctk.CTkFont(size=12)).pack(
+            side="left", padx=(0, 4)
+        )
+
+        batch_format_labels = list(OUTPUT_FORMATS.keys())
+        self._batch_format_var = ctk.StringVar(value=batch_format_labels[0])
+        self._batch_format_dropdown = ctk.CTkOptionMenu(
+            right_frame, variable=self._batch_format_var,
+            values=batch_format_labels, width=130,
+        )
+        self._batch_format_dropdown.pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            right_frame, text="输出目录", width=70,
+            command=self._browse_output_dir,
+        ).pack(side="left")
+
+    # ── 底部日志面板 ──────────────────────────────────────────
+
+    def _build_bottom_panel(self):
+        """底部日志区域"""
+        bottom = ctk.CTkFrame(self, height=BOTTOM_PANEL_HEIGHT, corner_radius=0)
+        bottom.grid(row=1, column=0, columnspan=2, sticky="sew")
+        bottom.grid_propagate(False)
+
+        # 标题
+        log_header = ctk.CTkFrame(bottom, fg_color="transparent")
+        log_header.pack(fill="x", padx=8, pady=(6, 2))
+
+        ctk.CTkLabel(
+            log_header, text="日志", font=ctk.CTkFont(size=13, weight="bold"),
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            log_header, text="清除日志", width=70, height=24,
+            fg_color="gray40", hover_color="gray30",
+            font=ctk.CTkFont(size=11),
+            command=self._clear_log,
+        ).pack(side="right")
+
+        # 日志文本框
+        self._log_textbox = ctk.CTkTextbox(
+            bottom, height=BOTTOM_PANEL_HEIGHT - 40,
+            font=ctk.CTkFont(size=11, family="Consolas"),
+            state="disabled", wrap="word",
+        )
+        self._log_textbox.pack(fill="both", expand=True, padx=8, pady=(2, 6))
+
+    # ══════════════════════════════════════════════════════════
+    #  配置恢复
+    # ══════════════════════════════════════════════════════════
+
+    def _restore_config(self):
+        """从 Config 恢复设置到控件"""
+        # 输出格式
+        saved_format = self.config.get("output_format", "llm-md")
+        for label, value in OUTPUT_FORMATS.items():
+            if value == saved_format:
+                self._format_var.set(label)
+                self._batch_format_var.set(label)
+                break
+
+        # 说话人名称
+        speaker_names = self.config.get("speaker_names", {})
+        if speaker_names.get("0"):
+            self._spk0_entry.insert(0, speaker_names["0"])
+        if speaker_names.get("1"):
+            self._spk1_entry.insert(0, speaker_names["1"])
+
+        # 路径
+        self._rec_dir_entry.insert(
+            0, self.config.get("recording_dir", r"C:\MeetScribe\recordings")
+        )
+        self._out_dir_entry.insert(
+            0, self.config.get("transcript_dir", r"C:\MeetScribe\transcripts")
+        )
+
+    def _save_current_config(self):
+        """将当前控件状态保存到配置"""
+        # 格式
+        fmt_label = self._format_var.get()
+        self.config.set("output_format", OUTPUT_FORMATS.get(fmt_label, "llm-md"))
+
+        # 说话人
+        speaker_names = {}
+        spk0 = self._spk0_entry.get().strip()
+        spk1 = self._spk1_entry.get().strip()
+        if spk0:
+            speaker_names["0"] = spk0
+        if spk1:
+            speaker_names["1"] = spk1
+        self.config.set("speaker_names", speaker_names)
+
+        # 路径
+        self.config.set("recording_dir", self._rec_dir_entry.get().strip())
+        self.config.set("transcript_dir", self._out_dir_entry.get().strip())
+
+        self.config.save()
+
+    # ══════════════════════════════════════════════════════════
+    #  录音控制
+    # ══════════════════════════════════════════════════════════
+
+    def _start_recording(self):
+        """开始录音"""
+        try:
+            self.recorder.start()
+        except Exception as e:
+            messagebox.showerror("录音错误", f"无法启动录音:\n{e}")
+            self._log(f"[错误] 录音启动失败: {e}")
+
+    def _stop_recording(self):
+        """停止录音"""
+        saved_file = self.recorder.stop()
+        if saved_file:
+            self._log(f"录音已保存: {os.path.basename(saved_file)}")
+            # 弹出对话框询问是否立即转写
+            self.after(300, lambda: self._ask_transcribe_after_record(saved_file))
+
+    def _ask_transcribe_after_record(self, file_path):
+        """录音结束后询问是否立即转写"""
+        result = messagebox.askyesno(
+            "录音完成",
+            f"录音已保存:\n{os.path.basename(file_path)}\n\n是否立即开始转写？",
+        )
+        if result:
+            # 获取当前格式
+            fmt_label = self._format_var.get()
+            fmt = OUTPUT_FORMATS.get(fmt_label, "llm-md")
+            speaker_names = self._get_speaker_names()
+            self._transcribe_single(file_path, fmt, speaker_names)
+
+    def _on_recorder_state_change(self, is_recording):
+        """录音状态变更回调（可能从非主线程调用）"""
+        self.after(0, self._update_recording_ui, is_recording)
+
+    def _update_recording_ui(self, is_recording):
+        """更新录音 UI 状态（主线程）"""
+        self._recording = is_recording
+        if is_recording:
+            self._btn_start_record.configure(state="disabled")
+            self._btn_stop_record.configure(state="normal")
+            self._record_status_dot.configure(fg_color="#e74c3c")
+            self._record_status_label.configure(text="录音中")
+            self._timer_label.configure(text_color="#e74c3c")
+            self._record_start_time = time.time()
+            self._tick_timer()
+            self._log("录音已开始")
+        else:
+            self._btn_start_record.configure(state="normal")
+            self._btn_stop_record.configure(state="disabled")
+            self._record_status_dot.configure(fg_color="gray40")
+            self._record_status_label.configure(text="未录音")
+            self._timer_label.configure(text="00:00:00", text_color="gray50")
+            if self._timer_after_id:
+                self.after_cancel(self._timer_after_id)
+                self._timer_after_id = None
+            self._log("录音已停止")
+
+    def _tick_timer(self):
+        """更新计时显示"""
+        if not self._recording or not self._record_start_time:
+            return
+        elapsed = time.time() - self._record_start_time
+        h = int(elapsed // 3600)
+        m = int((elapsed % 3600) // 60)
+        s = int(elapsed % 60)
+        self._timer_label.configure(text=f"{h:02d}:{m:02d}:{s:02d}")
+        self._timer_after_id = self.after(500, self._tick_timer)
+
+    def _on_recorder_save(self, file_path, duration_s):
+        """录音保存回调 → 自动添加到文件列表"""
+        self.after(0, self.file_manager.add_file, file_path, duration_s)
+
+    def _on_recorder_tick(self, elapsed_s):
+        """录音计时回调（后台线程，此处仅做备份，UI 计时由 _tick_timer 驱动）"""
+        pass
+
+    # ══════════════════════════════════════════════════════════
+    #  文件管理
+    # ══════════════════════════════════════════════════════════
+
+    def _add_files(self):
+        """打开文件对话框添加音频文件"""
+        paths = filedialog.askopenfilenames(
+            title="选择音频文件",
+            filetypes=AUDIO_EXTENSIONS,
+        )
+        if not paths:
+            return
+        for p in paths:
+            self.file_manager.add_file(p)
+            self._log(f"已添加文件: {os.path.basename(p)}")
+
+    def _delete_selected(self):
+        """删除选中的文件"""
+        if not self._selected_file_path:
+            messagebox.showinfo("提示", "请先点击文件行选中一个文件")
+            return
+        fname = os.path.basename(self._selected_file_path)
+        if messagebox.askyesno("确认删除", f"确定要从列表中移除:\n{fname}？"):
+            self.file_manager.remove_file(self._selected_file_path)
+            self._selected_file_path = None
+            self._log(f"已删除文件: {fname}")
+
+    def _clear_files(self):
+        """清空文件列表"""
+        if self.file_manager.count == 0:
+            return
+        if messagebox.askyesno("确认清空", "确定要清空所有文件列表？"):
+            self.file_manager.clear_all()
+            self._selected_file_path = None
+            self._log("文件列表已清空")
+
+    def _on_file_manager_event(self, event_type, item):
+        """文件管理事件回调"""
+        self.after(0, self._refresh_file_list)
+
+    def _refresh_file_list(self):
+        """刷新文件列表 UI"""
+        # 清除现有行
+        for path, widgets in self._file_rows.items():
+            for w in widgets.values():
+                w.destroy()
+        self._file_rows.clear()
+
+        files = self.file_manager.files
+
+        # 空列表提示
+        if not files:
+            self._empty_label.grid(row=0, column=0, columnspan=5, pady=40)
+            self._file_count_label.configure(text="共 0 个文件")
+            return
+
+        self._empty_label.grid_forget()
+        self._file_count_label.configure(text=f"共 {len(files)} 个文件")
+
+        for idx, f in enumerate(files):
+            row_idx = idx
+            is_selected = (f.file_path == self._selected_file_path)
+            row_bg = "gray25" if is_selected else "transparent"
+
+            # 行容器（用于点击选中）
+            row_frame = ctk.CTkFrame(
+                self._file_list_frame, fg_color=row_bg,
+                corner_radius=3, height=36,
+            )
+            row_frame.grid(row=row_idx, column=0, columnspan=5, sticky="ew", pady=1)
+
+            # 让行可以点击选中
+            row_frame.bind(
+                "<Button-1>",
+                lambda e, fp=f.file_path: self._select_file(fp),
+            )
+
+            # 使行内子控件也传递点击
+            col_style = {"font": ctk.CTkFont(size=12), "anchor": "w"}
+
+            # 文件名
+            name_lbl = ctk.CTkLabel(
+                row_frame, text=f"  {f.file_name}", width=200, **col_style,
+            )
+            name_lbl.grid(row=0, column=0, sticky="w", padx=4)
+            name_lbl.bind(
+                "<Button-1>",
+                lambda e, fp=f.file_path: self._select_file(fp),
+            )
+
+            # 时长
+            dur_lbl = ctk.CTkLabel(row_frame, text=f.duration_str, **col_style)
+            dur_lbl.grid(row=0, column=1, sticky="w", padx=4)
+            dur_lbl.bind(
+                "<Button-1>",
+                lambda e, fp=f.file_path: self._select_file(fp),
+            )
+
+            # 大小
+            size_lbl = ctk.CTkLabel(row_frame, text=f.size_str, **col_style)
+            size_lbl.grid(row=0, column=2, sticky="w", padx=4)
+            size_lbl.bind(
+                "<Button-1>",
+                lambda e, fp=f.file_path: self._select_file(fp),
+            )
+
+            # 状态
+            status_colors = {
+                FileStatus.PENDING: "gray50",
+                FileStatus.PROCESSING: "#f39c12",
+                FileStatus.DONE: "#2ecc71",
+                FileStatus.FAILED: "#e74c3c",
+                FileStatus.PAUSED: "#3498db",
+            }
+            status_text = f.status_icon
+            if f.status == FileStatus.FAILED and f.error_msg:
+                status_text = f"[ERR] {f.error_msg[:20]}"
+            status_lbl = ctk.CTkLabel(
+                row_frame, text=status_text,
+                font=ctk.CTkFont(size=11),
+                text_color=status_colors.get(f.status, "gray50"),
+                anchor="w",
+            )
+            status_lbl.grid(row=0, column=3, sticky="w", padx=4)
+
+            # 操作按钮
+            if f.status == FileStatus.DONE and f.result_path:
+                action_btn = ctk.CTkButton(
+                    row_frame, text="打开结果", width=70, height=26,
+                    font=ctk.CTkFont(size=11),
+                    command=lambda fp=f.file_path: self._open_result(fp),
+                )
+            elif f.status == FileStatus.PROCESSING:
+                action_btn = ctk.CTkLabel(
+                    row_frame, text="处理中...",
+                    font=ctk.CTkFont(size=11), text_color="#f39c12",
+                )
+            else:
+                action_btn = ctk.CTkButton(
+                    row_frame, text="转写", width=70, height=26,
+                    font=ctk.CTkFont(size=11),
+                    command=lambda fp=f.file_path: self._transcribe_single_file(fp),
+                )
+            action_btn.grid(row=0, column=4, sticky="w", padx=4)
+
+            # 保存 widget 引用
+            self._file_rows[f.file_path] = {
+                "row": row_frame,
+                "name": name_lbl,
+                "dur": dur_lbl,
+                "size": size_lbl,
+                "status": status_lbl,
+                "action": action_btn,
+            }
+
+    def _select_file(self, file_path):
+        """选中文件行"""
+        self._selected_file_path = file_path
+        self._refresh_file_list()
+
+    def _open_result(self, file_path):
+        """打开转写结果文件"""
+        item = self.file_manager.get_file(file_path)
+        if item and item.result_path and os.path.exists(item.result_path):
+            os.startfile(item.result_path)
+            self._log(f"已打开结果: {os.path.basename(item.result_path)}")
+        else:
+            messagebox.showinfo("提示", "结果文件不存在")
+
+    def _transcribe_single_file(self, file_path):
+        """转写单个文件（从行内按钮触发）"""
+        fmt_label = self._batch_format_var.get()
+        fmt = OUTPUT_FORMATS.get(fmt_label, "llm-md")
+        speaker_names = self._get_speaker_names()
+        self._transcribe_single(file_path, fmt, speaker_names)
+
+    # ══════════════════════════════════════════════════════════
+    #  转写逻辑
+    # ══════════════════════════════════════════════════════════
+
+    def _get_speaker_names(self):
+        """获取说话人名称映射"""
+        names = {}
+        spk0 = self._spk0_entry.get().strip()
+        spk1 = self._spk1_entry.get().strip()
+        if spk0:
+            names["0"] = spk0
+        if spk1:
+            names["1"] = spk1
+        return names
+
+    def _get_output_format(self):
+        """获取当前选择的输出格式代码"""
+        fmt_label = self._batch_format_var.get()
+        return OUTPUT_FORMATS.get(fmt_label, "llm-md")
+
+    def _transcribe_single(self, file_path, fmt, speaker_names):
+        """后台线程转写单个文件"""
+        if self._transcribing:
+            messagebox.showinfo("提示", "正在转写中，请等待完成后再试")
+            return
+        self._do_transcribe([file_path], fmt, speaker_names)
+
+    def _start_transcription(self):
+        """批量转写所有待处理文件"""
+        pending = self.file_manager.get_pending_files()
+        if not pending:
+            messagebox.showinfo("提示", "没有待转写的文件，请先添加音频文件")
+            return
+
+        fmt = self._get_output_format()
+        speaker_names = self._get_speaker_names()
+        paths = [f.file_path for f in pending]
+
+        self._log(f"开始批量转写 {len(paths)} 个文件...")
+        self._do_transcribe(paths, fmt, speaker_names)
+
+    def _do_transcribe(self, file_paths, fmt, speaker_names):
+        """在后台线程执行转写"""
+        if self._transcribing:
+            return
+
+        self._transcribing = True
+        self._btn_transcribe.configure(state="disabled", text="转写中...")
+        self._save_current_config()
+
+        # 确保输出目录存在
+        out_dir = self._out_dir_entry.get().strip()
+        os.makedirs(out_dir, exist_ok=True)
+
+        def worker():
+            try:
+                for fp in file_paths:
+                    fname = os.path.basename(fp)
+                    self.after(0, self._set_file_processing, fp)
+                    self.after(0, self._log, f"正在转写: {fname}")
+
+                    def progress_cb(msg):
+                        self.after(0, self._log, msg)
+
+                    result_text = self.transcriber.transcribe(
+                        audio_path=fp,
+                        output_format=fmt,
+                        speaker_names=speaker_names,
+                        progress_callback=progress_cb,
+                    )
+
+                    # 保存结果文件
+                    ext_map = {
+                        "llm-md": ".md", "md": ".md",
+                        "txt": ".txt", "srt": ".srt", "json": ".json",
+                    }
+                    ext = ext_map.get(fmt, ".txt")
+                    base_name = os.path.splitext(fname)[0]
+                    result_filename = f"{base_name}_transcript{ext}"
+                    result_path = os.path.join(out_dir, result_filename)
+
+                    with open(result_path, "w", encoding="utf-8") as rf:
+                        rf.write(result_text)
+
+                    self.after(0, self._set_file_done, fp, result_path)
+                    self.after(0, self._log,
+                               f"转写完成: {fname} -> {result_filename}")
+
+            except Exception as e:
+                err_msg = str(e)[:60]
+                self.after(0, self._log, f"[错误] 转写失败: {e}")
+                # 将正在处理的文件标记为失败
+                for fp in file_paths:
+                    item = self.file_manager.get_file(fp)
+                    if item and item.status == FileStatus.PROCESSING:
+                        self.after(0, self._set_file_failed, fp, err_msg)
+            finally:
+                self.after(0, self._on_transcription_finished)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+    def _set_file_processing(self, file_path):
+        """标记文件为处理中"""
+        self.file_manager.update_status(file_path, FileStatus.PROCESSING)
+
+    def _set_file_done(self, file_path, result_path):
+        """标记文件为完成"""
+        self.file_manager.update_status(file_path, FileStatus.DONE,
+                                        result_path=result_path)
+
+    def _set_file_failed(self, file_path, error_msg):
+        """标记文件为失败"""
+        self.file_manager.update_status(file_path, FileStatus.FAILED,
+                                        error_msg=error_msg)
+
+    def _on_transcription_finished(self):
+        """转写全部完成"""
+        self._transcribing = False
+        self._btn_transcribe.configure(state="normal", text="开始转写")
+        self._log("所有转写任务已完成")
+
+    # ══════════════════════════════════════════════════════════
+    #  浏览目录
+    # ══════════════════════════════════════════════════════════
+
+    def _browse_recording_dir(self):
+        """浏览选择录音保存目录"""
+        path = filedialog.askdirectory(title="选择录音保存目录")
+        if path:
+            self._rec_dir_entry.delete(0, "end")
+            self._rec_dir_entry.insert(0, path)
+            # 更新 Recorder 的保存目录
+            self.recorder.save_dir = path
+            os.makedirs(path, exist_ok=True)
+            self._log(f"录音保存目录已更新: {path}")
+
+    def _browse_output_dir(self):
+        """浏览选择转写输出目录"""
+        path = filedialog.askdirectory(title="选择转写输出目录")
+        if path:
+            self._out_dir_entry.delete(0, "end")
+            self._out_dir_entry.insert(0, path)
+            os.makedirs(path, exist_ok=True)
+            self._log(f"转写输出目录已更新: {path}")
+
+    # ══════════════════════════════════════════════════════════
+    #  日志
+    # ══════════════════════════════════════════════════════════
+
+    def _log(self, message):
+        """向日志区域追加带时间戳的消息"""
+        ts = datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] {message}\n"
+
+        self._log_textbox.configure(state="normal")
+        self._log_textbox.insert("end", line)
+        self._log_textbox.see("end")
+        self._log_textbox.configure(state="disabled")
+
+        # 同时写入 logger
+        logger.info(message)
+
+    def _clear_log(self):
+        """清除日志区域"""
+        self._log_textbox.configure(state="normal")
+        self._log_textbox.delete("1.0", "end")
+        self._log_textbox.configure(state="disabled")
+
+    # ══════════════════════════════════════════════════════════
+    #  窗口关闭
+    # ══════════════════════════════════════════════════════════
+
+    def _on_closing(self):
+        """窗口关闭事件"""
+        # 如果正在录音，先停止
+        if self._recording:
+            self.recorder.stop()
+
+        # 保存配置
+        self._save_current_config()
+
+        self.destroy()
+
+
+class GUILogHandler(logging.Handler):
+    """
+    自定义 logging Handler，将日志消息转发到 GUI 的日志区域。
+    在 main.py 中使用，避免循环引用。
+    """
+
+    def __init__(self, app):
+        super().__init__()
+        self._app = app
+
+    def emit(self, record):
+        try:
+            msg = self.format(record)
+            self._app.after(0, self._app._log, msg)
+        except Exception:
+            self.handleError(record)
